@@ -33,8 +33,8 @@ Se o valor não bater com o que está em `SHA256SUMS.txt` daquele release, **nã
 ```bash
 pip install esptool
 python gbsc_updater.py                              # abre a janela
-python gbsc_updater.py --ota 192.168.0.70 firmware/GBSC-PTBR-v1.0.5.bin
-python gbsc_updater.py --usb COM5 firmware/GBSC-PTBR-v1.0.5.bin
+python gbsc_updater.py --ota 192.168.0.70 firmware/GBSC-PTBR-v1.0.6.bin
+python gbsc_updater.py --usb COM5 firmware/GBSC-PTBR-v1.0.6.bin
 ```
 
 Os comandos `--ota`/`--usb` acima são o modo direto (sem janela, útil pra testes) e **não fazem** o backup automático — esse é um recurso da interface gráfica. Pra ter o backup, abra o programa sem argumentos e use os botões normalmente.
@@ -62,7 +62,9 @@ Como a GBS conecta de volta ao computador, o **Firewall do Windows** pode pedir 
 
 ## Como funciona (backup e restauração)
 
-O backup usa os mesmos endpoints que a webui já expõe em Sistema → Cópia (`/spiffs/dir`, `/spiffs/download`, `/spiffs/upload`) — o programa só automatiza o processo e adiciona uma cópia do firmware anterior (baixada do GitHub pela tag da versão, quando existe um release publicado com aquela versão). Restaurar primeiro regrava o firmware salvo (se houver) e espera a GBS voltar, depois reenvia os dados — nessa ordem, porque regravar firmware reinicia o aparelho.
+O backup usa os mesmos endpoints que a webui já expõe em Sistema → Cópia (`/spiffs/dir`, `/spiffs/download`, `/spiffs/upload`) — o programa só automatiza o processo e adiciona uma cópia do firmware anterior (baixada do GitHub pela tag da versão, quando existe um release publicado com aquela versão). Restaurar primeiro regrava o firmware salvo (se houver) e espera a GBS voltar, depois reenvia os dados — nessa ordem, porque regravar firmware reinicia o aparelho. No fim, reinicia a GBS para ela carregar as configurações restauradas.
+
+Teste do backup e da restauração, com uma GBS simulada: `py test_gbsc_updater.py`.
 
 ## Atualizando o firmware embutido
 

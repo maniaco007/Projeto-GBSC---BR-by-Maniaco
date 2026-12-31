@@ -73,6 +73,12 @@ void PersWiFiManager::handleWiFi()
         // (no stored SSID) with no network to reconnect to anyway.
         if (WiFi.SSID().length() > 0 && (_wasConnected || WiFi.getMode() == WIFI_AP)) {
             unsigned long now = millis();
+            // Someone is on our AP, probably setting up a new network:
+            // retrying now would drop them. Wait until they leave.
+            if (WiFi.getMode() == WIFI_AP && WiFi.softAPgetStationNum() > 0) {
+                _lastReconnectAttempt = now;
+                return;
+            }
             if (now - _lastReconnectAttempt >= WIFI_RECONNECT_RETRY_INTERVAL_MS) {
                 _lastReconnectAttempt = now;
                 _wasConnected = false;
@@ -94,6 +100,7 @@ void PersWiFiManager::handleWiFi()
     if ((WiFi.status() == WL_CONNECT_FAILED) || ((WiFi.status() != WL_CONNECTED) && ((millis() - _connectStartTime) > (1000 * WIFI_CONNECT_TIMEOUT)))) {
         startApMode();
         _connectStartTime = 0; //reset connect start time
+        _lastReconnectAttempt = millis(); // keep the AP up for a full retry interval
     }
 
 } //handleWiFi

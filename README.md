@@ -15,9 +15,9 @@
 
 <hr>
 
-<h2>📊 Números da Versão (v1.0.5)</h2>
+<h2>📊 Números da Versão (v1.0.6)</h2>
 <ul>
-  <li><strong>Firmware Otimizado:</strong> ~903 KB (86% do limite de 1.044.464 bytes)</li>
+  <li><strong>Firmware Otimizado:</strong> ~901 KB (86% do limite de 1.044.464 bytes)</li>
   <li><strong>Customização:</strong> 56 ícones de console, 51 animações de protetor de tela</li>
   <li><strong>Capacidade:</strong> 72 slots de perfil</li>
   <li><strong>Visual:</strong> 6 temas de cor, 2 idiomas integrados na WebUI</li>

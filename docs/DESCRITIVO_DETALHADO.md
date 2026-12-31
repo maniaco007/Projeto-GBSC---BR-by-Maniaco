@@ -2,7 +2,7 @@
 
 Registro completo do que foi feito nesta versão do firmware GBS-Control (chip Tvia Trueview5725, controlador ESP8266 / Wemos D1 mini), mantida por **Maniaco Game Room**. Está organizado por área, com o motivo técnico de cada decisão.
 
-**Números finais (v1.0.5):** firmware de ~903 KB (86% do limite de 1.044.464 bytes), 56 ícones de console, 51 animações de protetor de tela, 72 slots de perfil, 6 temas de cor, 2 idiomas na webui.
+**Números finais (v1.0.6):** firmware de ~901 KB (86% do limite de 1.044.464 bytes), 56 ícones de console, 51 animações de protetor de tela, 72 slots de perfil, 6 temas de cor, 2 idiomas na webui.
 
 ---
 
@@ -17,7 +17,7 @@ Registro completo do que foi feito nesta versão do firmware GBS-Control (chip T
 - **Migração SPIFFS → LittleFS** (formato atual do ESP8266). A primeira inicialização formata a área de dados — por isso o tutorial exige backup antes.
 - **Correção do menu OLED que não achava presets**: um arquivo ainda abria os presets pelo SPIFFS antigo enquanto a webui já usava LittleFS.
 - **Persistência de preferências**: o arquivo `/preferencesv2.txt` é sequencial (um byte por campo, sempre no fim), e cada campo tem um índice documentado. Novos campos foram apenas acrescentados, com valores padrão seguros para arquivos antigos.
-- **Arquivos auxiliares por slot** (1 byte por slot, no mesmo padrão dos ícones): `slot_icons.bin`, `slot_conn.bin`, `slot_input.bin` — sem alterar o formato de `slots.bin`, para não quebrar backups existentes.
+- **Arquivos auxiliares por slot** (1 byte por slot, no mesmo padrão dos ícones): `slot_icons.bin`, `slot_conn.bin` — sem alterar o formato de `slots.bin`, para não quebrar backups existentes.
 
 ## 3. Sistema de perfis (presets)
 

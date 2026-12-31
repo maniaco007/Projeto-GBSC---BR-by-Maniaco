@@ -412,6 +412,10 @@ const createIntervalChecks = () => {
 
 /* API services */
 
+// The firmware refuses to erase presets or change the wifi network without
+// this header, which other sites cannot send to the device.
+const WEBUI_HEADERS = { "X-GBS": "1" };
+
 const loadDoc = (link: string) => {
   return fetch(
     `http://${GBSControl.serverIP}/sc?${link}&nocache=${new Date().getTime()}`
@@ -455,9 +459,8 @@ const savePreset = () => {
           .catch(() => currentIconId)
           .then((iconId: number) => {
             fetch(
-              `/slot/save?index=${currentIndex}&name=${currentName.substring(
-                0,
-                24
+              `/slot/save?index=${currentIndex}&name=${encodeURIComponent(
+                currentName.substring(0, 24)
               )}&icon=${iconId}&conn=${connector}&${+new Date()}`
             )
               .then(() => {
@@ -506,13 +509,13 @@ const deletePreset = () => {
   }
   const ok = confirm(
     isEn()
-      ? `Delete preset "${slotName}"?\n\nThis removes all files of this slot and shifts the following slots up.`
-      : `Apagar o preset "${slotName}"?\n\nIsso remove todos os arquivos desse slot e desloca os slots seguintes para cima.`
+      ? `Delete preset "${slotName}"?\n\nThis removes all files of this slot and shifts the following slots up. If you use the Maniaco SCART Hub, check its console list afterwards.`
+      : `Apagar o preset "${slotName}"?\n\nIsso remove todos os arquivos desse slot e desloca os slots seguintes para cima. Se você usa o Maniaco SCART Hub, confira depois a lista de consoles dele.`
   );
   if (!ok) {
     return;
   }
-  fetch(`/slot/remove?1&${+new Date()}`)
+  fetch(`/slot/remove?1&${+new Date()}`, { headers: WEBUI_HEADERS })
     .then((r) => r.json())
     .then((success: boolean) => {
       if (success) {
@@ -873,6 +876,7 @@ const I18N_EN: { [pt: string]: string } = {
   "Erro ao salvar o preset": "Error saving the preset",
   "Atualização disponível": "Update available",
   "Arquivo de cópia inválido": "Invalid backup file",
+  "Falha ao fazer a cópia. Tente de novo.": "The backup failed. Please try again.",
   "Reiniciando o GBSControl.\nAguarde o wifi reconectar e clique OK": "Restarting GBSControl.\nWait for wifi to reconnect and click OK",
   "Trocando para o modo Ponto de Acesso. Conecte-se ao SSID gbscontrol e clique OK": "Switching to Access Point mode. Connect to the gbscontrol SSID and click OK",
 };
@@ -1365,7 +1369,7 @@ const doBackup = () => {
   let done = 0;
   let total = 0;
   fetch("/spiffs/dir")
-    .then((r) => r.json())
+    .then((r) => checkFetchResponseStatus(r).json())
     .then((files: string[]) => {
       backupFiles = files;
       total = files.length;
@@ -1414,6 +1418,10 @@ const doBackup = () => {
         `gbs-control.backup-${+new Date()}.bin`
       );
       GBSControl.ui.progressBackup.setAttribute("gbs-progress", ``);
+    })
+    .catch(() => {
+      GBSControl.ui.progressBackup.setAttribute("gbs-progress", ``);
+      gbsAlert(t("Falha ao fazer a cópia. Tente de novo.")).catch(() => {});
     });
 };
 
@@ -1458,7 +1466,7 @@ const doRestore = (file: ArrayBuffer) => {
     formData.append(
       "file",
       new Blob([fileContents], { type: "application/octet-stream" }),
-      fileName.substr(1)
+      fileName.replace(/^\//, "")
     );
 
     return fetch("/spiffs/upload", {
@@ -1554,6 +1562,7 @@ const wifiConnect = () => {
 
   fetch("/wifi/connect", {
     method: "POST",
+    headers: WEBUI_HEADERS,
     body: formData,
   }).then(() => {
     gbsAlert(
@@ -1647,6 +1656,7 @@ const wifiSetAPMode = () => {
 
   fetch("/wifi/connect", {
     method: "POST",
+    headers: WEBUI_HEADERS,
     body: formData,
   }).then(() => {
     gbsAlert(

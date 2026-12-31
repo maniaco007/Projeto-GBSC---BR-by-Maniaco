@@ -36,13 +36,6 @@ struct userOptions
     uint8_t wantFullHeight;
     uint8_t enableCalibrationADC;
     uint8_t scanlineStrength;
-    // 0 - auto detect (default), 1 - force RGB/RGBS, 2 - force Component/YPbPr
-    uint8_t inputSourceLock;
-    // screen / output shuts off after this many minutes without sync; 0 = disabled
-    uint8_t screenOffTimeoutMinutes;
-    // extra luma gain applied while scanlines are on, to compensate for the
-    // darker averaged brightness of the mixing-based scanline effect; 0 = off (old behavior)
-    uint8_t scanlineBrightnessBoost;
     // manual HTotal +/- fine-tune (from the Developer HTotal++/-- buttons),
     // re-applied after loading a fixed/built-in preset, which otherwise has
     // no way to remember it (custom preset slots already capture VDS_HSYNC_RST
@@ -57,11 +50,6 @@ struct userOptions
     // overriding whatever preset was last active. 0 = disabled: remember
     // and reapply the last active preset/resolution as before.
     uint8_t startupPresetSlot;
-    // "Link Entrada->Perfil" (idea from OSSC): remembers the last custom
-    // preset slot used on each physical input, so manually switching input
-    // (via inputSourceLock) can auto-reload it. Index 0 = RGB/RGBS, index 1
-    // = Componente. 0 = none recorded yet.
-    Ascii8 lastPresetPerInput[2];
 };
 
 
@@ -105,7 +93,6 @@ struct runTimeOptions
     bool motionAdaptiveDeinterlaceActive;
     bool deinterlaceAutoEnabled;
     bool scanlinesEnabled;
-    uint8_t appliedScanlineBrightnessBoost; // what enableScanlines() actually applied, so disableScanlines() undoes exactly that
     bool boardHasPower;
     bool presetIsPalForce60;
     bool syncTypeCsync;

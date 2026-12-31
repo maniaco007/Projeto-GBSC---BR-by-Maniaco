@@ -227,6 +227,24 @@ def _multipart_upload(ip, filename, data, timeout=15):
         resp.read()
 
 
+def _download_device_file(ip, path):
+    """Baixa um arquivo da GBS. Com pouca memoria livre ela responde
+    "false" no lugar do conteudo (com HTTP 200 ate a v1.0.5, 503 depois);
+    isso nunca pode ir para o backup, entao espera um pouco e tenta de novo."""
+    url = "http://%s/spiffs/download?file=%s" % (ip, urllib.parse.quote(path))
+    for attempt in range(1, 4):
+        try:
+            with urllib.request.urlopen(url, timeout=15) as resp:
+                data = resp.read()
+            if data == b"false":
+                raise UpdateError("a GBS esta com pouca memoria livre")
+            return data
+        except Exception as exc:  # noqa: BLE001
+            if attempt == 3:
+                raise UpdateError("Falha ao baixar '%s' da GBS durante o backup (%s)." % (path, exc))
+            time.sleep(1)
+
+
 def backup_device(ip, dest_path, log, progress, cancel=None):
     """Baixa TODOS os arquivos do LittleFS da GBS e empacota num unico
     arquivo, no MESMO formato que a webui ja usa (Sistema > Copia >
@@ -237,6 +255,8 @@ def backup_device(ip, dest_path, log, progress, cancel=None):
     try:
         with urllib.request.urlopen("http://%s/spiffs/dir" % ip, timeout=10) as resp:
             files = json.load(resp)
+        if not isinstance(files, list):
+            raise UpdateError("a GBS esta com pouca memoria livre, tente de novo")
     except Exception as exc:  # noqa: BLE001
         raise UpdateError("Nao consegui listar os arquivos da GBS para o backup (%s)." % exc)
 
@@ -245,12 +265,7 @@ def backup_device(ip, dest_path, log, progress, cancel=None):
     for i, path in enumerate(files):
         if cancel and cancel.is_set():
             raise UpdateError("Cancelado.")
-        url = "http://%s/spiffs/download?file=%s" % (ip, urllib.parse.quote(path))
-        try:
-            with urllib.request.urlopen(url, timeout=15) as resp:
-                contents.append(resp.read())
-        except Exception as exc:  # noqa: BLE001
-            raise UpdateError("Falha ao baixar '%s' da GBS durante o backup (%s)." % (path, exc))
+        contents.append(_download_device_file(ip, path))
         progress((i + 1) / float(total))
 
     header_obj = {path: len(data) for path, data in zip(files, contents)}
@@ -363,6 +378,18 @@ def restore_backup(ip, backup_folder, log, progress, cancel=None):
         ip, os.path.join(backup_folder, BACKUP_DATA_FILE), log,
         lambda v: progress(0.6 + v * 0.4), cancel,
     )
+    # A GBS le as configuracoes so ao ligar: sem reiniciar, ela continuaria
+    # com as antigas em RAM e as gravaria por cima das restauradas.
+    log("Reiniciando a GBS para usar os dados restaurados ...")
+    try:
+        urllib.request.urlopen("http://%s/uc?a" % ip, timeout=6).read()
+        time.sleep(3)  # da tempo de ela cair antes de perguntar se voltou
+        _wait_online(ip, log)
+    except Exception as exc:  # noqa: BLE001
+        raise UpdateError(
+            "Os dados foram restaurados, mas nao consegui reiniciar a GBS (%s).\n"
+            "Desligue e ligue a GBS antes de mudar qualquer opcao." % exc
+        )
     progress(1.0)
     log("Restauracao concluida!")
 
@@ -371,7 +398,8 @@ def download_github_asset(url, dest_path, log, progress):
     req = urllib.request.Request(url, headers={"User-Agent": APP_NAME})
     downloaded = 0
     with urllib.request.urlopen(req, timeout=30) as resp:
-        total = int(resp.headers.get("Content-Length", 0)) or MAX_FW
+        expected = int(resp.headers.get("Content-Length", 0))
+        total = expected or MAX_FW
         with open(dest_path, "wb") as f:
             while True:
                 chunk = resp.read(65536)
@@ -380,7 +408,7 @@ def download_github_asset(url, dest_path, log, progress):
                 f.write(chunk)
                 downloaded += len(chunk)
                 progress(min(downloaded / float(total), 1.0))
-    if downloaded < MIN_FW:
+    if downloaded < MIN_FW or (expected and downloaded != expected):
         raise UpdateError("O download do GitHub veio incompleto ou invalido.")
     log("Baixado: %s (%d KB)" % (os.path.basename(dest_path), downloaded // 1024))
 

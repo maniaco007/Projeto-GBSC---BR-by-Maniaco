@@ -32,11 +32,12 @@
 // Bump on every release. Exposed via /gbs/version so the webui and the
 // GBSC Updater can compare against the latest GitHub release and tell the
 // user an update is available.
-#define FIRMWARE_VERSION "1.0.5"
+#define FIRMWARE_VERSION "1.0.6"
 
 
 static inline void writeBytes(uint8_t slaveRegister, uint8_t *values, uint8_t numValues);
 const uint8_t *loadPresetFromSPIFFS(byte forVideoMode);
+class AsyncWebServerRequest; // the build's generated prototypes name it even with ENABLE_WIFI=0
 
 SSD1306Wire display(0x3c, D2, D1); //inits I2C address & pins for OLED
 const int pin_clk = 14;            //D5 = GPIO14 (input of one direction for encoder)
@@ -3697,11 +3698,12 @@ void doPostPresetLoadSteps()
         }
     } else {
         GBS::DEC_TEST_ENABLE::write(0); // no need for decimation test to be enabled
-        if (adco->r_gain != 0) {
+        if (adco->r_gain != 0 && !rto->isCustomPreset) {
             // Restore the fixed gain set via the "ganho" +/- buttons, otherwise
             // setAdcParametersGainAndOffset() above (called for every non-custom
             // preset apply, i.e. on every input resync) silently resets it back
-            // to the factory baseline right after the user adjusts it.
+            // to the factory baseline right after the user adjusts it. Custom
+            // presets carry their own gain, which must win over this one.
             GBS::ADC_RGCTRL::write(adco->r_gain);
             GBS::ADC_GGCTRL::write(adco->g_gain);
             GBS::ADC_BGCTRL::write(adco->b_gain);
@@ -7162,14 +7164,9 @@ void loadDefaultUserOptions()
     uopt->enableCalibrationADC = 1;          // #17
     uopt->scanlineStrength = 0x30;           // #18
     uopt->disableExternalClockGenerator = 0; // #19
-    uopt->inputSourceLock = 0;               // #20, 0 = auto detect
-    uopt->screenOffTimeoutMinutes = 0;       // #21, 0 = disabled
-    uopt->scanlineBrightnessBoost = 0;       // #22, 0 = off (old behavior)
     uopt->htotalTrim = 0;                    // #23, 0 = no trim
     uopt->oledPresetDisplayMode = 0;         // #24, 0 = preset name
     uopt->startupPresetSlot = 0;             // #25, 0 = disabled (remember last used preset)
-    uopt->lastPresetPerInput[0] = 0;         // #26, RGB/RGBS, 0 = none recorded
-    uopt->lastPresetPerInput[1] = 0;         // #27, Componente, 0 = none recorded
 }
 
 #if !ENABLE_WIFI
@@ -7496,15 +7493,10 @@ void setup()
             if (uopt->disableExternalClockGenerator > 1)
                 uopt->disableExternalClockGenerator = 0;
 
-            uopt->inputSourceLock = (uint8_t)(f.read() - '0'); // #20
-            if (uopt->inputSourceLock > 2)
-                uopt->inputSourceLock = 0;
-
-            int screenOffRead = f.read(); // #21, raw byte (0-254 minutes, 255 == unset/old file)
-            uopt->screenOffTimeoutMinutes = (screenOffRead < 0 || screenOffRead == 255) ? 0 : (uint8_t)screenOffRead;
-
-            int boostRead = f.read(); // #22, raw byte, 255 == unset/old file
-            uopt->scanlineBrightnessBoost = (boostRead < 0 || boostRead == 255 || boostRead > 0x40) ? 0 : (uint8_t)boostRead;
+            // #20-#22: unused, kept so the fields after them don't move
+            f.read();
+            f.read();
+            f.read();
 
             int trimRead = f.read(); // #23, raw byte offset by 128 (signed -30..30), -1 == unset/old file
             if (trimRead < 0) {
@@ -7519,12 +7511,6 @@ void setup()
 
             int startupSlotRead = f.read(); // #25, raw byte, -1 == unset/old file
             uopt->startupPresetSlot = (startupSlotRead < 0) ? 0 : (uint8_t)startupSlotRead;
-
-            int lastRgbRead = f.read(); // #26, raw byte, -1 == unset/old file
-            uopt->lastPresetPerInput[0] = (lastRgbRead < 0) ? 0 : (uint8_t)lastRgbRead;
-
-            int lastCompRead = f.read(); // #27, raw byte, -1 == unset/old file
-            uopt->lastPresetPerInput[1] = (lastCompRead < 0) ? 0 : (uint8_t)lastCompRead;
 
             f.close();
         }
@@ -8226,7 +8212,7 @@ void loop()
                     // Fixed/built-in presets can't store this in their register
                     // dump (they're compiled constants), so remember it as a
                     // trim to re-apply after the next fixed preset load.
-                    if (uopt->htotalTrim < 30) {
+                    if (!rto->isCustomPreset && uopt->htotalTrim < 30) {
                         uopt->htotalTrim++;
                         saveUserPrefs();
                     }
@@ -8242,7 +8228,7 @@ void loop()
                     }
                     rto->forceRetime = 1;
                     applyBestHTotal(GBS::VDS_HSYNC_RST::read() - 1);
-                    if (uopt->htotalTrim > -30) {
+                    if (!rto->isCustomPreset && uopt->htotalTrim > -30) {
                         uopt->htotalTrim--;
                         saveUserPrefs();
                     }
@@ -9100,7 +9086,6 @@ void handleType2Command(char argument)
         case '3': // load custom preset
         {
             uopt->presetPreference = OutputCustomized; // custom
-            applyPresetInputLink(uopt->presetSlot);
             if (rto->videoStandardInput == 14) {
                 // vga upscale path: let synwatcher handle it
                 rto->videoStandardInput = 15;
@@ -9653,6 +9638,62 @@ void handleType2Command(char argument)
 #if ENABLE_WIFI
 WiFiEventHandler disconnectedEventHandler;
 
+// Requests that change or erase things must carry this header: only the
+// device's own page can send it, other sites opened on the same network can't.
+bool isFromWebui(AsyncWebServerRequest *request)
+{
+    return request->hasHeader("X-GBS");
+}
+
+void fillEmptySlots(SlotMetaArray &slotsObject)
+{
+    memset(&slotsObject, 0, sizeof(slotsObject));
+    for (int i = 0; i < SLOTS_TOTAL; i++) {
+        slotsObject.slot[i].slot = i;
+        slotsObject.slot[i].wantStepResponse = true;
+        slotsObject.slot[i].wantPeaking = true;
+        strncpy(slotsObject.slot[i].name, EMPTY_SLOT_NAME, sizeof(slotsObject.slot[i].name));
+    }
+}
+
+void writeSlotTable(const SlotMetaArray &slotsObject)
+{
+    File f = LittleFS.open(SLOTS_FILE, "w");
+    f.write((const uint8_t *)&slotsObject, sizeof(slotsObject));
+    f.close();
+}
+
+// Files with 1 byte per slot (SLOT_ICONS_FILE, SLOT_CONNECTOR_FILE). A
+// missing or odd-sized file reads as all zeros and returns false.
+bool readSlotBytes(const char *path, uint8_t *values)
+{
+    memset(values, 0, SLOTS_TOTAL);
+    File f = LittleFS.open(path, "r");
+    bool valid = f && f.size() == SLOTS_TOTAL && f.read(values, SLOTS_TOTAL) == SLOTS_TOTAL;
+    if (f) {
+        f.close();
+    }
+    return valid;
+}
+
+void writeSlotBytes(const char *path, const uint8_t *values)
+{
+    File f = LittleFS.open(path, "w");
+    f.write(values, SLOTS_TOTAL);
+    f.close();
+}
+
+void sendSlotBytes(AsyncWebServerRequest *request, const char *path)
+{
+    if (ESP.getFreeHeap() > 10000) {
+        uint8_t values[SLOTS_TOTAL];
+        if (!readSlotBytes(path, values)) {
+            writeSlotBytes(path, values);
+        }
+        request->send(LittleFS, path, "application/octet-stream");
+    }
+}
+
 void startWebserver()
 {
     persWM.setApCredentials(ap_ssid, ap_password);
@@ -9719,6 +9760,10 @@ void startWebserver()
     });
 
     server.on("/wifi/connect", HTTP_POST, [](AsyncWebServerRequest *request) {
+        if (!isFromWebui(request)) {
+            request->send(403, "application/json", "false");
+            return;
+        }
         AsyncWebServerResponse *response =
             request->beginResponse(200, "application/json", "true");
         request->send(response);
@@ -9751,20 +9796,8 @@ void startWebserver()
                     return;
                 }
                 SlotMetaArray &slotsObject = *slotsHolder;
-                File slotsBinaryFileWrite = LittleFS.open(SLOTS_FILE, "w");
-                for (int i = 0; i < SLOTS_TOTAL; i++) {
-                    slotsObject.slot[i].slot = i;
-                    slotsObject.slot[i].presetID = 0;
-                    slotsObject.slot[i].scanlines = 0;
-                    slotsObject.slot[i].scanlinesStrength = 0;
-                    slotsObject.slot[i].wantVdsLineFilter = false;
-                    slotsObject.slot[i].wantStepResponse = true;
-                    slotsObject.slot[i].wantPeaking = true;
-                    char emptySlotName[25] = "Empty                   ";
-                    strncpy(slotsObject.slot[i].name, emptySlotName, 25);
-                }
-                slotsBinaryFileWrite.write((byte *)&slotsObject, sizeof(slotsObject));
-                slotsBinaryFileWrite.close();
+                fillEmptySlots(slotsObject);
+                writeSlotTable(slotsObject);
             } else {
                 slotsBinaryFileRead.close();
             }
@@ -9774,42 +9807,11 @@ void startWebserver()
     });
 
     server.on("/bin/slot_icons.bin", HTTP_GET, [](AsyncWebServerRequest *request) {
-        if (ESP.getFreeHeap() > 10000) {
-            File iconsRead = LittleFS.open(SLOT_ICONS_FILE, "r");
-            if (!iconsRead || iconsRead.size() != SLOTS_TOTAL) {
-                if (iconsRead) {
-                    iconsRead.close();
-                }
-                uint8_t icons[SLOTS_TOTAL] = {0};
-                File iconsWrite = LittleFS.open(SLOT_ICONS_FILE, "w");
-                iconsWrite.write(icons, SLOTS_TOTAL);
-                iconsWrite.close();
-            } else {
-                iconsRead.close();
-            }
-
-            request->send(LittleFS, SLOT_ICONS_FILE, "application/octet-stream");
-        }
+        sendSlotBytes(request, SLOT_ICONS_FILE);
     });
 
     server.on("/bin/slot_conn.bin", HTTP_GET, [](AsyncWebServerRequest *request) {
-        if (ESP.getFreeHeap() > 10000) {
-            File connRead = LittleFS.open(SLOT_CONNECTOR_FILE, "r");
-            if (!connRead || connRead.size() != SLOTS_TOTAL) {
-                if (connRead) {
-                    connRead.close();
-                }
-                static uint8_t conns[SLOTS_TOTAL];
-                memset(conns, 0, sizeof(conns));
-                File connWrite = LittleFS.open(SLOT_CONNECTOR_FILE, "w");
-                connWrite.write(conns, SLOTS_TOTAL);
-                connWrite.close();
-            } else {
-                connRead.close();
-            }
-
-            request->send(LittleFS, SLOT_CONNECTOR_FILE, "application/octet-stream");
-        }
+        sendSlotBytes(request, SLOT_CONNECTOR_FILE);
     });
 
     server.on("/slot/set", HTTP_GET, [](AsyncWebServerRequest *request) {
@@ -9853,29 +9855,11 @@ void startWebserver()
                     goto fail;
                 }
                 SlotMetaArray &slotsObject = *slotsHolder;
-                memset(&slotsObject, 0, sizeof(slotsObject));
+                fillEmptySlots(slotsObject);
                 File slotsBinaryFileRead = LittleFS.open(SLOTS_FILE, "r");
-
                 if (slotsBinaryFileRead) {
                     slotsBinaryFileRead.read((byte *)&slotsObject, sizeof(slotsObject));
                     slotsBinaryFileRead.close();
-                } else {
-                    File slotsBinaryFileWrite = LittleFS.open(SLOTS_FILE, "w");
-
-                    for (int i = 0; i < SLOTS_TOTAL; i++) {
-                        slotsObject.slot[i].slot = i;
-                        slotsObject.slot[i].presetID = 0;
-                        slotsObject.slot[i].scanlines = 0;
-                        slotsObject.slot[i].scanlinesStrength = 0;
-                        slotsObject.slot[i].wantVdsLineFilter = false;
-                        slotsObject.slot[i].wantStepResponse = true;
-                        slotsObject.slot[i].wantPeaking = true;
-                        char emptySlotName[25] = "Empty                   ";
-                        strncpy(slotsObject.slot[i].name, emptySlotName, 25);
-                    }
-
-                    slotsBinaryFileWrite.write((byte *)&slotsObject, sizeof(slotsObject));
-                    slotsBinaryFileWrite.close();
                 }
 
                 // index param
@@ -9902,64 +9886,24 @@ void startWebserver()
                 slotsObject.slot[slotIndex].wantStepResponse = uopt->wantStepResponse;
                 slotsObject.slot[slotIndex].wantPeaking = uopt->wantPeaking;
 
-                File slotsBinaryOutputFile = LittleFS.open(SLOTS_FILE, "w");
-                slotsBinaryOutputFile.write((byte *)&slotsObject, sizeof(slotsObject));
-                slotsBinaryOutputFile.close();
+                writeSlotTable(slotsObject);
 
                 // icon param (optional, defaults to 0 / generic)
-                static uint8_t icons[SLOTS_TOTAL];
-                memset(icons, 0, sizeof(icons));
-                File iconsRead = LittleFS.open(SLOT_ICONS_FILE, "r");
-                if (iconsRead && iconsRead.size() == SLOTS_TOTAL) {
-                    iconsRead.read(icons, SLOTS_TOTAL);
-                }
-                if (iconsRead) {
-                    iconsRead.close();
-                }
+                static uint8_t values[SLOTS_TOTAL]; // not on the small callback stack
+                readSlotBytes(SLOT_ICONS_FILE, values);
                 if (params > 2) {
-                    AsyncWebParameter *slotIconParam = request->getParam(2);
-                    icons[slotIndex] = lowByte(slotIconParam->value().toInt());
+                    values[slotIndex] = lowByte(request->getParam(2)->value().toInt());
                 }
-                File iconsWrite = LittleFS.open(SLOT_ICONS_FILE, "w");
-                iconsWrite.write(icons, SLOTS_TOTAL);
-                iconsWrite.close();
-
-                // "Link Perfil->Entrada" (idea from OSSC): remember which
-                // physical input was active while this preset was tuned, so
-                // loading it later can switch back to it automatically.
-                static uint8_t inputs[SLOTS_TOTAL];
-                memset(inputs, 0, sizeof(inputs));
-                File inputsRead = LittleFS.open(SLOT_INPUT_FILE, "r");
-                if (inputsRead && inputsRead.size() == SLOTS_TOTAL) {
-                    inputsRead.read(inputs, SLOTS_TOTAL);
-                }
-                if (inputsRead) {
-                    inputsRead.close();
-                }
-                inputs[slotIndex] = GBS::ADC_INPUT_SEL::read() ? 1 : 2;
-                File inputsWrite = LittleFS.open(SLOT_INPUT_FILE, "w");
-                inputsWrite.write(inputs, SLOTS_TOTAL);
-                inputsWrite.close();
+                writeSlotBytes(SLOT_ICONS_FILE, values);
 
                 // connector param (optional, defaults to 0 / not set):
                 // 1=SCART, 2=VGA, 3=Componente, 4=RGBS
-                static uint8_t connectors[SLOTS_TOTAL];
-                memset(connectors, 0, sizeof(connectors));
-                File connRead = LittleFS.open(SLOT_CONNECTOR_FILE, "r");
-                if (connRead && connRead.size() == SLOTS_TOTAL) {
-                    connRead.read(connectors, SLOTS_TOTAL);
-                }
-                if (connRead) {
-                    connRead.close();
-                }
+                readSlotBytes(SLOT_CONNECTOR_FILE, values);
                 if (params > 3) {
-                    AsyncWebParameter *slotConnParam = request->getParam(3);
-                    uint8_t connValue = lowByte(slotConnParam->value().toInt());
-                    connectors[slotIndex] = connValue <= 4 ? connValue : 0;
+                    uint8_t connValue = lowByte(request->getParam(3)->value().toInt());
+                    values[slotIndex] = connValue <= 4 ? connValue : 0;
                 }
-                File connWrite = LittleFS.open(SLOT_CONNECTOR_FILE, "w");
-                connWrite.write(connectors, SLOTS_TOTAL);
-                connWrite.close();
+                writeSlotBytes(SLOT_CONNECTOR_FILE, values);
 
                 result = true;
             }
@@ -9970,6 +9914,10 @@ void startWebserver()
     });
 
     server.on("/slot/remove", HTTP_GET, [](AsyncWebServerRequest *request) {
+        if (!isFromWebui(request)) {
+            request->send(403, "application/json", "false");
+            return;
+        }
         bool result = false;
         int params = request->params();
         if (params > 0)
@@ -10006,45 +9954,15 @@ void startWebserver()
                 String slotName = slotsObject.slot[currentSlot].name;
 
                 static uint8_t icons[SLOTS_TOTAL];
-                memset(icons, 0, sizeof(icons));
-                File iconsFileRead = LittleFS.open(SLOT_ICONS_FILE, "r");
-                if (iconsFileRead && iconsFileRead.size() == SLOTS_TOTAL) {
-                    iconsFileRead.read(icons, SLOTS_TOTAL);
-                }
-                if (iconsFileRead) {
-                    iconsFileRead.close();
-                }
-
-                static uint8_t inputs[SLOTS_TOTAL];
-                memset(inputs, 0, sizeof(inputs));
-                File inputsFileRead = LittleFS.open(SLOT_INPUT_FILE, "r");
-                if (inputsFileRead && inputsFileRead.size() == SLOTS_TOTAL) {
-                    inputsFileRead.read(inputs, SLOTS_TOTAL);
-                }
-                if (inputsFileRead) {
-                    inputsFileRead.close();
-                }
-
+                readSlotBytes(SLOT_ICONS_FILE, icons);
                 static uint8_t connectors[SLOTS_TOTAL];
-                memset(connectors, 0, sizeof(connectors));
-                File connFileRead = LittleFS.open(SLOT_CONNECTOR_FILE, "r");
-                if (connFileRead && connFileRead.size() == SLOTS_TOTAL) {
-                    connFileRead.read(connectors, SLOTS_TOTAL);
-                }
-                if (connFileRead) {
-                    connFileRead.close();
-                }
+                readSlotBytes(SLOT_CONNECTOR_FILE, connectors);
 
-                // remove preset files
-                LittleFS.remove("/preset_ntsc." + String((char)slot));
-                LittleFS.remove("/preset_pal." + String((char)slot));
-                LittleFS.remove("/preset_ntsc_480p." + String((char)slot));
-                LittleFS.remove("/preset_pal_576p." + String((char)slot));
-                LittleFS.remove("/preset_ntsc_720p." + String((char)slot));
-                LittleFS.remove("/preset_ntsc_1080p." + String((char)slot));
-                LittleFS.remove("/preset_medium_res." + String((char)slot));
-                LittleFS.remove("/preset_vga_upscale." + String((char)slot));
-                LittleFS.remove("/preset_unknown." + String((char)slot));
+                // every video mode a preset file can exist for
+                static const uint8_t videoModes[] = {0, 1, 2, 3, 4, 5, 6, 8, 14};
+                for (uint8_t mode : videoModes) {
+                    LittleFS.remove(presetFileName(mode, slot));
+                }
 
                 uint8_t loopCount = 0;
                 uint8_t flag = 1;
@@ -10053,17 +9971,11 @@ void startWebserver()
                     slot = slotIndexMap[currentSlot + loopCount];
                     nextSlot = slotIndexMap[currentSlot + loopCount + 1];
                     flag = 0;
-                    flag += LittleFS.rename("/preset_ntsc." + String((char)(nextSlot)), "/preset_ntsc." + String((char)slot));
-                    flag += LittleFS.rename("/preset_pal." + String((char)(nextSlot)), "/preset_pal." + String((char)slot));
-                    flag += LittleFS.rename("/preset_ntsc_480p." + String((char)(nextSlot)), "/preset_ntsc_480p." + String((char)slot));
-                    flag += LittleFS.rename("/preset_pal_576p." + String((char)(nextSlot)), "/preset_pal_576p." + String((char)slot));
-                    flag += LittleFS.rename("/preset_ntsc_720p." + String((char)(nextSlot)), "/preset_ntsc_720p." + String((char)slot));
-                    flag += LittleFS.rename("/preset_ntsc_1080p." + String((char)(nextSlot)), "/preset_ntsc_1080p." + String((char)slot));
-                    flag += LittleFS.rename("/preset_medium_res." + String((char)(nextSlot)), "/preset_medium_res." + String((char)slot));
-                    flag += LittleFS.rename("/preset_vga_upscale." + String((char)(nextSlot)), "/preset_vga_upscale." + String((char)slot));
-                    flag += LittleFS.rename("/preset_unknown." + String((char)(nextSlot)), "/preset_unknown." + String((char)slot));
+                    for (uint8_t mode : videoModes) {
+                        flag += LittleFS.rename(presetFileName(mode, nextSlot), presetFileName(mode, slot));
+                    }
 
-                    slotsObject.slot[currentSlot + loopCount].slot = slotsObject.slot[currentSlot + loopCount + 1].slot;
+                    // .slot is the entry's own index, so it does not move
                     slotsObject.slot[currentSlot + loopCount].presetID = slotsObject.slot[currentSlot + loopCount + 1].presetID;
                     slotsObject.slot[currentSlot + loopCount].scanlines = slotsObject.slot[currentSlot + loopCount + 1].scanlines;
                     slotsObject.slot[currentSlot + loopCount].scanlinesStrength = slotsObject.slot[currentSlot + loopCount + 1].scanlinesStrength;
@@ -10073,26 +9985,27 @@ void startWebserver()
                     // slotsObject.slot[currentSlot + loopCount].name = slotsObject.slot[currentSlot + loopCount + 1].name;
                     strncpy(slotsObject.slot[currentSlot + loopCount].name, slotsObject.slot[currentSlot + loopCount + 1].name, 25);
                     icons[currentSlot + loopCount] = icons[currentSlot + loopCount + 1];
-                    inputs[currentSlot + loopCount] = inputs[currentSlot + loopCount + 1];
                     connectors[currentSlot + loopCount] = connectors[currentSlot + loopCount + 1];
                     loopCount++;
                 }
 
-                File slotsBinaryFileWrite = LittleFS.open(SLOTS_FILE, "w");
-                slotsBinaryFileWrite.write((byte *)&slotsObject, sizeof(slotsObject));
-                slotsBinaryFileWrite.close();
+                writeSlotTable(slotsObject);
+                writeSlotBytes(SLOT_ICONS_FILE, icons);
+                writeSlotBytes(SLOT_CONNECTOR_FILE, connectors);
 
-                File iconsFileWrite = LittleFS.open(SLOT_ICONS_FILE, "w");
-                iconsFileWrite.write(icons, SLOTS_TOTAL);
-                iconsFileWrite.close();
-
-                File inputsFileWrite = LittleFS.open(SLOT_INPUT_FILE, "w");
-                inputsFileWrite.write(inputs, SLOTS_TOTAL);
-                inputsFileWrite.close();
-
-                File connFileWrite = LittleFS.open(SLOT_CONNECTOR_FILE, "w");
-                connFileWrite.write(connectors, SLOTS_TOTAL);
-                connFileWrite.close();
+                // Startup Profile is stored by letter: follow the preset that
+                // moved up (the last pass moved nothing), or turn it off if
+                // that preset is the one just removed.
+                if (uopt->startupPresetSlot != 0) {
+                    int startupIndex = slotIndexMap.indexOf((char)uopt->startupPresetSlot);
+                    if (startupIndex == currentSlot) {
+                        uopt->startupPresetSlot = 0;
+                        requestSaveUserPrefs();
+                    } else if (startupIndex > currentSlot && startupIndex < currentSlot + loopCount) {
+                        uopt->startupPresetSlot = (Ascii8)slotIndexMap[startupIndex - 1];
+                        requestSaveUserPrefs();
+                    }
+                }
 
                 SerialM.println("Preset \"" + slotName + "\" removed");
                 result = true;
@@ -10186,10 +10099,11 @@ void startWebserver()
             if (params > 0) {
                 request->send(LittleFS, request->getParam(0)->value(), String(), true);
             } else {
-                request->send(200, "application/json", "false");
+                request->send(400, "application/json", "false");
             }
         } else {
-            request->send(200, "application/json", "false");
+            // not 200: backups would store this body as the file's content
+            request->send(503, "application/json", "false");
         }
     });
 
@@ -10212,11 +10126,7 @@ void startWebserver()
             request->send(200, "application/json", output);
             return;
         }
-        request->send(200, "application/json", "false");
-    });
-
-    server.on("/spiffs/format", HTTP_GET, [](AsyncWebServerRequest *request) {
-        request->send(200, "application/json", LittleFS.format() ? "true" : "false");
+        request->send(503, "application/json", "false");
     });
 
     server.on("/wifi/status", HTTP_GET, [](AsyncWebServerRequest *request) {
@@ -10255,12 +10165,12 @@ void startWebserver()
                 disableScanlines();
                 SerialM.println("off");
             }
-            saveUserPrefs();
 
             uopt->scanlineStrength = slotsObject.slot[currentSlot].scanlinesStrength;
             uopt->wantVdsLineFilter = slotsObject.slot[currentSlot].wantVdsLineFilter;
             uopt->wantStepResponse = slotsObject.slot[currentSlot].wantStepResponse;
             uopt->wantPeaking = slotsObject.slot[currentSlot].wantPeaking;
+            saveUserPrefs();
             result = true;
         }
 
@@ -10350,6 +10260,7 @@ void initUpdateOTA()
             SerialM.println("Receive Failed");
         else if (error == OTA_END_ERROR)
             SerialM.println("End Failed");
+        LittleFS.begin(); // onStart unmounted it, and the old firmware keeps running
     });
     ArduinoOTA.begin();
     yield();
@@ -10364,62 +10275,39 @@ void StrClear(char *str, uint16_t length)
     }
 }
 
+// Empty for video modes that have no preset file.
+String presetFileName(uint8_t videoMode, Ascii8 slot)
+{
+    const char *name;
+    switch (videoMode) {
+        case 0: name = "unknown"; break;
+        case 1: name = "ntsc"; break;
+        case 2: name = "pal"; break;
+        case 3: name = "ntsc_480p"; break;
+        case 4: name = "pal_576p"; break;
+        case 5: name = "ntsc_720p"; break;
+        case 6: name = "ntsc_1080p"; break;
+        case 8: name = "medium_res"; break;
+        case 14: name = "vga_upscale"; break;
+        default: return String();
+    }
+    return String("/preset_") + name + "." + String((char)slot);
+}
+
 const uint8_t *loadPresetFromSPIFFS(byte forVideoMode)
 {
     static uint8_t preset[432];
+    const uint8_t *defaultPreset = (forVideoMode == 2 || forVideoMode == 4) ? pal_240p : ntsc_240p;
     String s = "";
-    Ascii8 slot = 0;
-    File f;
-
-    f = LittleFS.open("/preferencesv2.txt", "r");
-    if (f) {
-        SerialM.println(F("preferencesv2.txt opened"));
-        uint8_t result[3];
-        result[0] = f.read(); // todo: move file cursor manually
-        result[1] = f.read();
-        result[2] = f.read();
-
-        f.close();
-        slot = result[2];
-    } else {
-        // file not found, we don't know what preset to load
-        SerialM.println(F("please select a preset slot first!")); // say "slot" here to make people save usersettings
-        if (forVideoMode == 2 || forVideoMode == 4)
-            return pal_240p;
-        else
-            return ntsc_240p;
-    }
 
     SerialM.print(F("loading from preset slot "));
-    SerialM.print((char)slot);
+    SerialM.print((char)uopt->presetSlot);
     SerialM.print(": ");
 
-    if (forVideoMode == 1) {
-        f = LittleFS.open("/preset_ntsc." + String((char)slot), "r");
-    } else if (forVideoMode == 2) {
-        f = LittleFS.open("/preset_pal." + String((char)slot), "r");
-    } else if (forVideoMode == 3) {
-        f = LittleFS.open("/preset_ntsc_480p." + String((char)slot), "r");
-    } else if (forVideoMode == 4) {
-        f = LittleFS.open("/preset_pal_576p." + String((char)slot), "r");
-    } else if (forVideoMode == 5) {
-        f = LittleFS.open("/preset_ntsc_720p." + String((char)slot), "r");
-    } else if (forVideoMode == 6) {
-        f = LittleFS.open("/preset_ntsc_1080p." + String((char)slot), "r");
-    } else if (forVideoMode == 8) {
-        f = LittleFS.open("/preset_medium_res." + String((char)slot), "r");
-    } else if (forVideoMode == 14) {
-        f = LittleFS.open("/preset_vga_upscale." + String((char)slot), "r");
-    } else if (forVideoMode == 0) {
-        f = LittleFS.open("/preset_unknown." + String((char)slot), "r");
-    }
-
+    File f = LittleFS.open(presetFileName(forVideoMode, uopt->presetSlot), "r");
     if (!f) {
         SerialM.println(F("no preset file for this slot and source"));
-        if (forVideoMode == 2 || forVideoMode == 4)
-            return pal_240p;
-        else
-            return ntsc_240p;
+        return defaultPreset;
     } else {
         SerialM.println(f.name());
         s = f.readStringUntil('}');
@@ -10428,15 +10316,20 @@ const uint8_t *loadPresetFromSPIFFS(byte forVideoMode)
 
     char *tmp;
     uint16_t i = 0;
-    tmp = strtok(&s[0], ",");
+    tmp = strtok(&s[0], ",\r\n");
     while (tmp) {
         if (i >= sizeof(preset)) {
             SerialM.println(F("preset file corrupt: too many values, truncating"));
             break;
         }
         preset[i++] = (uint8_t)atoi(tmp);
-        tmp = strtok(NULL, ",");
+        tmp = strtok(NULL, ",\r\n");
         yield(); // wifi stack
+    }
+    if (i < sizeof(preset)) {
+        // the rest of the buffer still holds the previously loaded preset
+        SerialM.println(F("preset file corrupt: incomplete, using default"));
+        return defaultPreset;
     }
 
     return preset;
@@ -10445,48 +10338,11 @@ const uint8_t *loadPresetFromSPIFFS(byte forVideoMode)
 void savePresetToSPIFFS()
 {
     uint8_t readout = 0;
-    File f;
-    Ascii8 slot = 0;
-
-    // first figure out if the user has set a preferenced slot
-    f = LittleFS.open("/preferencesv2.txt", "r");
-    if (f) {
-        uint8_t result[3];
-        result[0] = f.read(); // todo: move file cursor manually
-        result[1] = f.read();
-        result[2] = f.read();
-
-        f.close();
-        slot = result[2]; // got the slot to save to now
-    } else {
-        // file not found, we don't know where to save this preset
-        SerialM.println(F("please select a preset slot first!"));
-        return;
-    }
 
     SerialM.print(F("saving to preset slot "));
-    SerialM.println(String((char)slot));
+    SerialM.println(String((char)uopt->presetSlot));
 
-    if (rto->videoStandardInput == 1) {
-        f = LittleFS.open("/preset_ntsc." + String((char)slot), "w");
-    } else if (rto->videoStandardInput == 2) {
-        f = LittleFS.open("/preset_pal." + String((char)slot), "w");
-    } else if (rto->videoStandardInput == 3) {
-        f = LittleFS.open("/preset_ntsc_480p." + String((char)slot), "w");
-    } else if (rto->videoStandardInput == 4) {
-        f = LittleFS.open("/preset_pal_576p." + String((char)slot), "w");
-    } else if (rto->videoStandardInput == 5) {
-        f = LittleFS.open("/preset_ntsc_720p." + String((char)slot), "w");
-    } else if (rto->videoStandardInput == 6) {
-        f = LittleFS.open("/preset_ntsc_1080p." + String((char)slot), "w");
-    } else if (rto->videoStandardInput == 8) {
-        f = LittleFS.open("/preset_medium_res." + String((char)slot), "w");
-    } else if (rto->videoStandardInput == 14) {
-        f = LittleFS.open("/preset_vga_upscale." + String((char)slot), "w");
-    } else if (rto->videoStandardInput == 0) {
-        f = LittleFS.open("/preset_unknown." + String((char)slot), "w");
-    }
-
+    File f = LittleFS.open(presetFileName(rto->videoStandardInput, uopt->presetSlot), "w");
     if (!f) {
         SerialM.println(F("open save file failed!"));
     } else {
@@ -10564,42 +10420,6 @@ void requestSaveUserPrefs() {
     prefsSaveRequestedAt = millis();
 }
 
-// "Link Perfil<->Entrada" (idea from OSSC). Reads /slot_input.bin (1 byte
-// per slot) for the given slot letter. Returns 0 (no link) if unset or the
-// file doesn't exist.
-uint8_t getSlotLinkedInput(Ascii8 slot) {
-    int index = slotIndexMap.indexOf((char)slot);
-    if (index < 0) {
-        return 0;
-    }
-    File f = LittleFS.open(SLOT_INPUT_FILE, "r");
-    if (!f) {
-        return 0;
-    }
-    uint8_t value = 0;
-    if (f.seek(index)) {
-        int b = f.read();
-        if (b >= 0) {
-            value = (uint8_t)b;
-        }
-    }
-    f.close();
-    return value;
-}
-
-// Called whenever a custom preset finishes loading (both webui and OLED
-// paths). Applies "Link Perfil->Entrada" (forces the input that was active
-// when this slot was saved, if any was recorded) and records this slot as
-// the last one used on the resulting active input, for "Link Entrada->Perfil".
-void applyPresetInputLink(Ascii8 slot) {
-    uint8_t linked = getSlotLinkedInput(slot);
-    if (linked == 1 || linked == 2) {
-        uopt->inputSourceLock = linked;
-    }
-    uint8_t effectiveInput = (linked == 1 || linked == 2) ? linked : (GBS::ADC_INPUT_SEL::read() ? 1 : 2);
-    uopt->lastPresetPerInput[effectiveInput - 1] = slot;
-}
-
 void saveUserPrefs()
 {
     File f = LittleFS.open("/preferencesv2.txt", "w");
@@ -10626,14 +10446,12 @@ void saveUserPrefs()
     f.write(uopt->enableCalibrationADC + '0');          // #17
     f.write(uopt->scanlineStrength + '0');              // #18
     f.write(uopt->disableExternalClockGenerator + '0'); // #19
-    f.write(uopt->inputSourceLock + '0');               // #20
-    f.write(uopt->screenOffTimeoutMinutes);             // #21, raw byte
-    f.write(uopt->scanlineBrightnessBoost);             // #22, raw byte
+    f.write('0');                                       // #20, unused
+    f.write((uint8_t)0);                                // #21, unused
+    f.write((uint8_t)0);                                // #22, unused
     f.write((uint8_t)(uopt->htotalTrim + 128));         // #23, signed, offset by 128
     f.write(uopt->oledPresetDisplayMode);               // #24, raw byte
     f.write(uopt->startupPresetSlot);                   // #25, raw byte
-    f.write(uopt->lastPresetPerInput[0]);                // #26, raw byte
-    f.write(uopt->lastPresetPerInput[1]);                // #27, raw byte
 
     f.close();
 }

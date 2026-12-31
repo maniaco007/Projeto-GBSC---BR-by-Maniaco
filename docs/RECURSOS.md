@@ -29,7 +29,7 @@ Pra quem está desenvolvendo (ambiente sem GBS plugada via USB), o caminho diret
 
 O IP pode ser descoberto por `gbscontrol.local` (mDNS) quando a rede suporta, ou direto pelo roteador.
 
-**Backup automático:** o GBSC Updater faz esse backup completo **sozinho** antes de qualquer gravação (presets, `preferencesv2.txt`, `slots.bin`, ícones/conectores/entradas por slot, e o firmware anterior quando acha a versão no GitHub) — cancela a atualização se o backup falhar, e tem uma aba própria (**Restaurar backup**) pra desfazer com um clique. Isso é o mesmo mecanismo que a webui usa (`/spiffs/dir` + download/upload de cada arquivo), só que automatizado. Detalhes em `docs/DESCRITIVO_DETALHADO.md` (seção 12).
+**Backup automático:** o GBSC Updater faz esse backup completo **sozinho** antes de qualquer gravação (presets, `preferencesv2.txt`, `slots.bin`, ícones/conectores por slot, e o firmware anterior quando acha a versão no GitHub) — cancela a atualização se o backup falhar, e tem uma aba própria (**Restaurar backup**) pra desfazer com um clique. Isso é o mesmo mecanismo que a webui usa (`/spiffs/dir` + download/upload de cada arquivo), só que automatizado. Detalhes em `docs/DESCRITIVO_DETALHADO.md` (seção 12).
 
 ## Novos Controles na Webui
 

@@ -21,7 +21,6 @@
 
 typedef TV5725<GBS_ADDR> GBS;
 extern void applyPresets(uint8_t videoMode);
-extern void applyPresetInputLink(Ascii8 slot);
 extern void setOutModeHdBypass(bool bypass);
 extern void saveUserPrefs();
 extern float getOutputFrameRate();
@@ -81,7 +80,7 @@ bool resolutionMenuHandler(OLEDMenuManager *manager, OLEDMenuItem *item, OLEDMen
             preset = PresetPreference::OutputDownscale;
             break;
         case MT_BYPASS:
-            preset = PresetPreference::OutputCustomized;
+            preset = PresetPreference::OutputBypass;
             break;
         default:
             break;
@@ -133,7 +132,6 @@ bool presetSelectionMenuHandler(OLEDMenuManager *manager, OLEDMenuItem *item, OL
     display->display();
     uopt->presetSlot = (Ascii8)slotIndexMap[item->tag];
     uopt->presetPreference = PresetPreference::OutputCustomized;
-    applyPresetInputLink(uopt->presetSlot);
     saveUserPrefs();
     if (rto->videoStandardInput == 14) {
         // vga upscale path: let synwatcher handle it
@@ -151,12 +149,17 @@ bool presetSelectionMenuHandler(OLEDMenuManager *manager, OLEDMenuItem *item, OL
 }
 bool presetsCreationMenuHandler(OLEDMenuManager *manager, OLEDMenuItem *item, OLEDMenuNav, bool)
 {
+    // menu items only keep a pointer to their text, so it must outlive this call
+    static char itemNames[OLED_MENU_MAX_SUBITEMS_NUM][sizeof(SlotMeta::name)];
     SlotMetaArray slotsObject;
     File slotsBinaryFileRead = LittleFS.open(SLOTS_FILE, "r");
     manager->clearSubItems(item);
+    bool slotsRead = false;
     if (slotsBinaryFileRead) {
-        slotsBinaryFileRead.read((byte *)&slotsObject, sizeof(slotsObject));
+        slotsRead = slotsBinaryFileRead.read((byte *)&slotsObject, sizeof(slotsObject)) == (int)sizeof(slotsObject);
         slotsBinaryFileRead.close();
+    }
+    if (slotsRead) {
 
         // List named slots alphabetically instead of storage/save order.
         const SlotMeta *named[SLOTS_TOTAL];
@@ -182,7 +185,10 @@ bool presetsCreationMenuHandler(OLEDMenuManager *manager, OLEDMenuItem *item, OL
         bool tooMany = numNamed > OLED_MENU_MAX_SUBITEMS_NUM;
         int limit = tooMany ? (OLED_MENU_MAX_SUBITEMS_NUM - 1) : numNamed;
         for (int i = 0; i < limit; ++i) {
-            manager->registerItem(item, named[i]->slot, named[i]->name, presetSelectionMenuHandler, nullptr, TEXT_ALIGN_LEFT);
+            strlcpy(itemNames[i], named[i]->name, sizeof(itemNames[i]));
+            // tag = position in the table; the stored .slot can be stale in
+            // files written by older versions after a preset was removed
+            manager->registerItem(item, named[i] - slotsObject.slot, itemNames[i], presetSelectionMenuHandler, nullptr, TEXT_ALIGN_LEFT);
         }
         if (tooMany) {
             manager->registerItem(item, 0, IMAGE_ITEM(TEXT_TOO_MANY_PRESETS));
@@ -272,10 +278,9 @@ static bool getActivePresetName(char *outName, size_t outSize)
     if (!f) {
         return false;
     }
-    SlotMetaArray slotsObject;
+    SlotMeta slot;
     bool found = false;
-    if (f.read((byte *)&slotsObject, sizeof(slotsObject)) == (int)sizeof(slotsObject)) {
-        const SlotMeta &slot = slotsObject.slot[index];
+    if (f.seek(index * sizeof(SlotMeta)) && f.read((byte *)&slot, sizeof(slot)) == (int)sizeof(slot)) {
         if (strlen(slot.name) && strcmp(EMPTY_SLOT_NAME, slot.name) != 0) {
             strncpy(outName, slot.name, outSize - 1);
             outName[outSize - 1] = 0;
