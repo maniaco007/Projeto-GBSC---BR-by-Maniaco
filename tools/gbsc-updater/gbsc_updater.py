@@ -18,21 +18,19 @@ import glob
 import hashlib
 import json
 import os
-import queue
 import re
 import socket
 import struct
 import sys
-import tempfile
-import threading
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
 import uuid
 
+from idioma import t
+
 APP_NAME = "GBSC Updater"
-APP_VERSION = "1.0"
 OTA_PORT = 8266
 CHUNK = 1460
 MIN_FW = 200 * 1024
@@ -111,6 +109,13 @@ def bundled_firmware():
     return files[-1] if files else ""
 
 
+def app_version():
+    """A versao do programa e a do firmware que ele leva (a mesma tag da release): e com ela
+    que a atualizacao automatica compara, e assim nao ha um segundo numero para esquecer."""
+    match = _FIRMWARE_VERSION_RE.search(os.path.basename(bundled_firmware()))
+    return ".".join(match.groups()) if match else "0"
+
+
 def _parse_version(v):
     """Extrai os numeros de uma string de versao tipo 'v1.0.10' ou '1.0.10'
     para comparar numericamente - uma comparacao de texto colocaria
@@ -135,8 +140,8 @@ def fetch_latest_release_info():
             data = json.load(resp)
     except Exception as exc:  # noqa: BLE001
         raise UpdateError(
-            "Nao consegui checar atualizacoes no GitHub (%s).\n"
-            "Confira sua conexao com a internet." % exc
+            t("Não consegui checar atualizações no GitHub (%s).\nConfira sua conexão com a internet.",
+              "Could not check for updates on GitHub (%s).\nCheck your internet connection.") % exc
         )
     tag = data.get("tag_name", "")
     asset = next(
@@ -144,7 +149,8 @@ def fetch_latest_release_info():
         None,
     )
     if not tag or not asset:
-        raise UpdateError("O release mais recente no GitHub nao tem um arquivo .bin anexado.")
+        raise UpdateError(t("O release mais recente no GitHub não tem um arquivo .bin anexado.",
+                            "The latest GitHub release has no .bin file attached."))
     return tag, asset["browser_download_url"], asset["name"]
 
 
@@ -189,16 +195,17 @@ def _wait_online(ip, log, timeout=60):
     gravacao). Nao levanta erro se o tempo esgotar - quem chama decide o
     que fazer (normalmente so avisar e seguir, ja que o reboot pode
     demorar mais numa rede lenta)."""
-    log("Aguardando a GBS voltar (nao desligue) ...")
+    log(t("Aguardando a GBS voltar (não desligue) ...", "Waiting for the GBS to come back (do not turn it off) ..."))
     deadline = time.time() + timeout
     while time.time() < deadline:
         try:
             urllib.request.urlopen("http://%s/gbs/heap" % ip, timeout=3).read()
-            log("GBS respondendo de novo.")
+            log(t("GBS respondendo de novo.", "The GBS is answering again."))
             return True
         except Exception:  # noqa: BLE001
             time.sleep(2)
-    log("A GBS ainda nao respondeu apos %ds - pode estar demorando mais que o normal." % timeout)
+    log(t("A GBS ainda não respondeu após %ds - pode estar demorando mais que o normal.",
+          "The GBS has not answered after %ds - it may be taking longer than usual.") % timeout)
     return False
 
 
@@ -237,11 +244,12 @@ def _download_device_file(ip, path):
             with urllib.request.urlopen(url, timeout=15) as resp:
                 data = resp.read()
             if data == b"false":
-                raise UpdateError("a GBS esta com pouca memoria livre")
+                raise UpdateError(t("a GBS está com pouca memória livre", "the GBS is low on free memory"))
             return data
         except Exception as exc:  # noqa: BLE001
             if attempt == 3:
-                raise UpdateError("Falha ao baixar '%s' da GBS durante o backup (%s)." % (path, exc))
+                raise UpdateError(t("Falha ao baixar '%s' da GBS durante o backup (%s).",
+                                    "Could not download '%s' from the GBS during the backup (%s).") % (path, exc))
             time.sleep(1)
 
 
@@ -256,15 +264,17 @@ def backup_device(ip, dest_path, log, progress, cancel=None):
         with urllib.request.urlopen("http://%s/spiffs/dir" % ip, timeout=10) as resp:
             files = json.load(resp)
         if not isinstance(files, list):
-            raise UpdateError("a GBS esta com pouca memoria livre, tente de novo")
+            raise UpdateError(t("a GBS está com pouca memória livre, tente de novo",
+                                "the GBS is low on free memory, try again"))
     except Exception as exc:  # noqa: BLE001
-        raise UpdateError("Nao consegui listar os arquivos da GBS para o backup (%s)." % exc)
+        raise UpdateError(t("Não consegui listar os arquivos da GBS para o backup (%s).",
+                            "Could not list the GBS files for the backup (%s).") % exc)
 
     total = len(files) or 1
     contents = []
     for i, path in enumerate(files):
         if cancel and cancel.is_set():
-            raise UpdateError("Cancelado.")
+            raise UpdateError(t("Cancelado.", "Cancelled."))
         contents.append(_download_device_file(ip, path))
         progress((i + 1) / float(total))
 
@@ -275,7 +285,7 @@ def backup_device(ip, dest_path, log, progress, cancel=None):
         f.write(header_json)
         for data in contents:
             f.write(data)
-    log("Backup dos dados da GBS salvo (%d arquivos)." % len(files))
+    log(t("Backup dos dados da GBS salvo (%d arquivos).", "GBS data backup saved (%d files).") % len(files))
 
 
 def restore_device(ip, backup_path, log, progress, cancel=None):
@@ -284,26 +294,27 @@ def restore_device(ip, backup_path, log, progress, cancel=None):
     with open(backup_path, "rb") as f:
         raw = f.read()
     if len(raw) < 6 or raw[4:6] != b'{"':
-        raise UpdateError("Arquivo de backup invalido ou corrompido.")
+        raise UpdateError(t("Arquivo de backup inválido ou corrompido.", "Invalid or damaged backup file."))
     header_size = struct.unpack(">I", raw[0:4])[0]
     try:
         header_obj = json.loads(raw[4:4 + header_size].decode("ascii"))
     except Exception:  # noqa: BLE001
-        raise UpdateError("Arquivo de backup invalido ou corrompido.")
+        raise UpdateError(t("Arquivo de backup inválido ou corrompido.", "Invalid or damaged backup file."))
 
     offset = 4 + header_size
     total = len(header_obj) or 1
     for i, (path, size) in enumerate(header_obj.items()):
         if cancel and cancel.is_set():
-            raise UpdateError("Cancelado.")
+            raise UpdateError(t("Cancelado.", "Cancelled."))
         data = raw[offset:offset + size]
         offset += size
         try:
             _multipart_upload(ip, path.lstrip("/"), data)
         except Exception as exc:  # noqa: BLE001
-            raise UpdateError("Falha ao restaurar '%s' na GBS (%s)." % (path, exc))
+            raise UpdateError(t("Falha ao restaurar '%s' na GBS (%s).",
+                                "Could not restore '%s' to the GBS (%s).") % (path, exc))
         progress((i + 1) / float(total))
-    log("Dados restaurados na GBS (%d arquivos)." % len(header_obj))
+    log(t("Dados restaurados na GBS (%d arquivos).", "Data restored to the GBS (%d files).") % len(header_obj))
 
 
 def save_backup_snapshot(ip, log, progress, cancel=None):
@@ -328,7 +339,8 @@ def save_backup_snapshot(ip, log, progress, cancel=None):
         found = fetch_release_by_tag("v%s" % version)
         if found:
             fw_url, fw_name = found
-            log("Guardando tambem o firmware atual (%s) para poder desfazer depois ..." % fw_name)
+            log(t("Guardando também o firmware atual (%s) para poder desfazer depois ...",
+                  "Also keeping the current firmware (%s) so you can undo later ...") % fw_name)
             try:
                 download_github_asset(
                     fw_url, os.path.join(folder, BACKUP_FIRMWARE_FILE), log,
@@ -336,9 +348,10 @@ def save_backup_snapshot(ip, log, progress, cancel=None):
                 )
                 has_firmware = True
             except Exception as exc:  # noqa: BLE001
-                log("Nao consegui baixar o firmware atual do GitHub (%s) - "
-                    "o backup dos dados foi feito normalmente, so nao vai dar "
-                    "pra reverter o firmware automaticamente depois." % exc)
+                log(t("Não consegui baixar o firmware atual do GitHub (%s) - o backup dos dados foi feito "
+                      "normalmente, só não vai dar pra reverter o firmware automaticamente depois.",
+                      "Could not download the current firmware from GitHub (%s) - the data backup is fine, "
+                      "but the firmware cannot be reverted automatically later.") % exc)
     progress(1.0)
 
     info = {
@@ -349,7 +362,7 @@ def save_backup_snapshot(ip, log, progress, cancel=None):
     }
     with open(os.path.join(folder, BACKUP_INFO_FILE), "w", encoding="utf-8") as f:
         json.dump(info, f, ensure_ascii=False, indent=2)
-    log("Backup completo em: %s" % folder)
+    log(t("Backup completo em: %s", "Full backup in: %s") % folder)
     return folder
 
 
@@ -360,38 +373,43 @@ def restore_backup(ip, backup_folder, log, progress, cancel=None):
     qualquer estado em RAM, mas nao mexe no LittleFS."""
     info_path = os.path.join(backup_folder, BACKUP_INFO_FILE)
     if not os.path.isfile(info_path):
-        raise UpdateError("Pasta de backup invalida (sem %s)." % BACKUP_INFO_FILE)
+        raise UpdateError(t("Pasta de backup inválida (sem %s).", "Invalid backup folder (no %s).") % BACKUP_INFO_FILE)
     with open(info_path, "r", encoding="utf-8") as f:
         info = json.load(f)
 
     firmware_path = os.path.join(backup_folder, BACKUP_FIRMWARE_FILE)
     if info.get("has_firmware") and os.path.isfile(firmware_path):
-        log("Regravando o firmware da epoca do backup (v%s) ..." % info.get("device_version", "?"))
+        log(t("Regravando o firmware da época do backup (v%s) ...",
+              "Writing back the firmware from the time of the backup (v%s) ...") % info.get("device_version", "?"))
         ota_upload(ip, firmware_path, log, lambda v: progress(v * 0.6), cancel)
         _wait_online(ip, log)
     else:
-        log("Esse backup nao tem o firmware salvo - restaurando so os dados, "
-            "por cima do firmware que estiver rodando agora na GBS.")
+        log(t("Esse backup não tem o firmware salvo - restaurando só os dados, "
+              "por cima do firmware que estiver rodando agora na GBS.",
+              "This backup has no saved firmware - restoring only the data, "
+              "on top of the firmware the GBS is running now."))
 
-    log("Restaurando presets e configuracoes ...")
+    log(t("Restaurando presets e configurações ...", "Restoring presets and settings ..."))
     restore_device(
         ip, os.path.join(backup_folder, BACKUP_DATA_FILE), log,
         lambda v: progress(0.6 + v * 0.4), cancel,
     )
     # A GBS le as configuracoes so ao ligar: sem reiniciar, ela continuaria
     # com as antigas em RAM e as gravaria por cima das restauradas.
-    log("Reiniciando a GBS para usar os dados restaurados ...")
+    log(t("Reiniciando a GBS para usar os dados restaurados ...", "Restarting the GBS to use the restored data ..."))
     try:
         urllib.request.urlopen("http://%s/uc?a" % ip, timeout=6).read()
         time.sleep(3)  # da tempo de ela cair antes de perguntar se voltou
         _wait_online(ip, log)
     except Exception as exc:  # noqa: BLE001
         raise UpdateError(
-            "Os dados foram restaurados, mas nao consegui reiniciar a GBS (%s).\n"
-            "Desligue e ligue a GBS antes de mudar qualquer opcao." % exc
+            t("Os dados foram restaurados, mas não consegui reiniciar a GBS (%s).\n"
+              "Desligue e ligue a GBS antes de mudar qualquer opção.",
+              "The data was restored, but the GBS could not be restarted (%s).\n"
+              "Turn the GBS off and on before changing any option.") % exc
         )
     progress(1.0)
-    log("Restauracao concluida!")
+    log(t("Restauração concluída!", "Restore complete!"))
 
 
 def download_github_asset(url, dest_path, log, progress):
@@ -409,20 +427,22 @@ def download_github_asset(url, dest_path, log, progress):
                 downloaded += len(chunk)
                 progress(min(downloaded / float(total), 1.0))
     if downloaded < MIN_FW or (expected and downloaded != expected):
-        raise UpdateError("O download do GitHub veio incompleto ou invalido.")
-    log("Baixado: %s (%d KB)" % (os.path.basename(dest_path), downloaded // 1024))
+        raise UpdateError(t("O download do GitHub veio incompleto ou inválido.", "The GitHub download is incomplete or invalid."))
+    log(t("Baixado: %s (%d KB)", "Downloaded: %s (%d KB)") % (os.path.basename(dest_path), downloaded // 1024))
 
 
 def check_firmware_file(path):
     if not path or not os.path.isfile(path):
-        raise UpdateError("Escolha o arquivo do firmware (.bin).")
+        raise UpdateError(t("Escolha o arquivo do firmware (.bin).", "Choose the firmware file (.bin)."))
     size = os.path.getsize(path)
     with open(path, "rb") as f:
         magic = f.read(1)
     if magic != b"\xe9" or size < MIN_FW or size > MAX_FW:
         raise UpdateError(
-            "Esse arquivo nao parece ser um firmware valido para a GBS.\n"
-            "Use o arquivo .bin do GBS-Control PT-BR (cerca de 900 KB)."
+            t("Esse arquivo não parece ser um firmware válido para a GBS.\n"
+              "Use o arquivo .bin do GBS-Control PT-BR (cerca de 900 KB).",
+              "This file does not look like a valid GBS firmware.\n"
+              "Use the GBS-Control PT-BR .bin file (about 900 KB).")
         )
     return size
 
@@ -431,11 +451,13 @@ def enable_ota_http(ip, log):
     """Pede pra GBS ligar o servico de OTA (mesmo que o botao 'Habilitar OTA' da webui)."""
     try:
         urllib.request.urlopen("http://%s/sc?c" % ip, timeout=6).read()
-        log("Servico de atualizacao ligado na GBS.")
+        log(t("Serviço de atualização ligado na GBS.", "Update service turned on in the GBS."))
     except Exception as exc:  # noqa: BLE001
         raise UpdateError(
-            "Nao consegui falar com a GBS em %s (%s).\n"
-            "Confira o IP, se ela esta ligada e na mesma rede Wi-Fi que este computador." % (ip, exc)
+            t("Não consegui falar com a GBS em %s (%s).\n"
+              "Confira o IP, se ela está ligada e na mesma rede Wi-Fi que este computador.",
+              "Could not reach the GBS at %s (%s).\n"
+              "Check the IP, that it is on and on the same Wi-Fi network as this computer.") % (ip, exc)
         )
 
 
@@ -444,28 +466,30 @@ def ota_upload(ip, path, log, progress, cancel=None):
     with open(path, "rb") as f:
         md5 = hashlib.md5(f.read()).hexdigest()
 
-    log("Verificando a GBS em %s ..." % ip)
+    log(t("Verificando a GBS em %s ...", "Checking the GBS at %s ...") % ip)
     enable_ota_http(ip, log)
 
-    log("ATENCAO: se o Windows abrir um aviso do Firewall, clique em 'Permitir acesso'.")
+    log(t("ATENÇÃO: se o Windows abrir um aviso do Firewall, clique em 'Permitir acesso'.",
+          "NOTE: if Windows shows a Firewall warning, click 'Allow access'."))
     conn = None
     server = None
     try:
         for attempt in range(1, 4):
             if cancel and cancel.is_set():
-                raise UpdateError("Cancelado.")
+                raise UpdateError(t("Cancelado.", "Cancelled."))
             server = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
             server.bind(("", 0))
             server.listen(1)
             host_port = server.getsockname()[1]
             invite = ("0 %d %d %s\n" % (host_port, size, md5)).encode()
-            log("Convidando a GBS para receber o firmware (tentativa %d de 3) ..." % attempt)
+            log(t("Convidando a GBS para receber o firmware (tentativa %d de 3) ...",
+                  "Inviting the GBS to receive the firmware (attempt %d of 3) ...") % attempt)
             accepted = False
             with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as udp:
                 udp.settimeout(1.5)
                 for _ in range(8):
                     if cancel and cancel.is_set():
-                        raise UpdateError("Cancelado.")
+                        raise UpdateError(t("Cancelado.", "Cancelled."))
                     udp.sendto(invite, (ip, OTA_PORT))
                     try:
                         answer = udp.recv(64).decode(errors="ignore")
@@ -475,7 +499,8 @@ def ota_upload(ip, path, log, progress, cancel=None):
                         accepted = True
                         break
                     if answer.startswith("AUTH"):
-                        raise UpdateError("Essa GBS pede senha de OTA, o que este programa nao suporta.")
+                        raise UpdateError(t("Essa GBS pede senha de OTA, o que este programa não suporta.",
+                                            "This GBS asks for an OTA password, which this program does not support."))
             if not accepted:
                 server.close()
                 continue
@@ -484,25 +509,32 @@ def ota_upload(ip, path, log, progress, cancel=None):
                 conn, _addr = server.accept()
                 break
             except socket.timeout:
-                log("A GBS nao conseguiu se conectar de volta (Firewall?). Tentando de novo ...")
+                log(t("A GBS não conseguiu se conectar de volta (Firewall?). Tentando de novo ...",
+                      "The GBS could not connect back (Firewall?). Trying again ..."))
                 server.close()
                 continue
         if conn is None:
             raise UpdateError(
-                "Nao consegui completar a conexao com a GBS.\n"
-                "1) Confira o IP e se a GBS esta na mesma rede Wi-Fi.\n"
-                "2) Se o Firewall do Windows perguntou algo, clique em 'Permitir acesso' "
-                "(rede privada) e tente de novo.\n"
-                "3) Se persistir, desligue e ligue a GBS."
+                t("Não consegui completar a conexão com a GBS.\n"
+                  "1) Confira o IP e se a GBS está na mesma rede Wi-Fi.\n"
+                  "2) Se o Firewall do Windows perguntou algo, clique em 'Permitir acesso' "
+                  "(rede privada) e tente de novo.\n"
+                  "3) Se persistir, desligue e ligue a GBS.",
+                  "Could not complete the connection with the GBS.\n"
+                  "1) Check the IP and that the GBS is on the same Wi-Fi network.\n"
+                  "2) If the Windows Firewall asked something, click 'Allow access' "
+                  "(private network) and try again.\n"
+                  "3) If it keeps failing, turn the GBS off and on.")
             )
 
-        log("Enviando o firmware (nao desligue a GBS) ...")
+        log(t("Enviando o firmware (não desligue a GBS) ...", "Sending the firmware (do not turn the GBS off) ..."))
         sent = 0
         response = ""
         with open(path, "rb") as f:
             while True:
                 if cancel and cancel.is_set():
-                    raise UpdateError("Cancelado. A GBS continua com o firmware anterior.")
+                    raise UpdateError(t("Cancelado. A GBS continua com o firmware anterior.",
+                                        "Cancelled. The GBS keeps the previous firmware."))
                 chunk = f.read(CHUNK)
                 if not chunk:
                     break
@@ -513,9 +545,9 @@ def ota_upload(ip, path, log, progress, cancel=None):
                 try:
                     response += conn.recv(16).decode(errors="ignore")
                 except socket.timeout:
-                    raise UpdateError("A GBS parou de responder durante o envio.")
+                    raise UpdateError(t("A GBS parou de responder durante o envio.", "The GBS stopped answering during the upload."))
 
-        log("Envio concluido. Aguardando a GBS confirmar ...")
+        log(t("Envio concluído. Aguardando a GBS confirmar ...", "Upload finished. Waiting for the GBS to confirm ..."))
         conn.settimeout(15)
         try:
             while "OK" not in response:
@@ -526,9 +558,10 @@ def ota_upload(ip, path, log, progress, cancel=None):
         except socket.timeout:
             pass
         if "OK" not in response:
-            raise UpdateError("A GBS nao confirmou a gravacao. Espere ela reiniciar e confira se atualizou.")
+            raise UpdateError(t("A GBS não confirmou a gravação. Espere ela reiniciar e confira se atualizou.",
+                                "The GBS did not confirm the write. Wait for it to restart and check whether it updated."))
         progress(1.0)
-        log("Pronto! A GBS vai reiniciar sozinha em instantes.")
+        log(t("Pronto! A GBS vai reiniciar sozinha em instantes.", "Done! The GBS will restart by itself in a moment."))
     finally:
         # Garante que os sockets nunca vazem, mesmo se uma excecao nao prevista
         # (OSError, ConnectionResetError, etc.) sair de qualquer ponto acima.
@@ -566,7 +599,7 @@ class _LogWriter:
 def usb_flash(port, path, erase, log):
     check_firmware_file(path)
     if not port:
-        raise UpdateError("Escolha a porta USB (COM) da GBS.")
+        raise UpdateError(t("Escolha a porta USB (COM) da GBS.", "Choose the USB (COM) port of the GBS."))
     import esptool
 
     writer = _LogWriter(log)
@@ -575,386 +608,31 @@ def usb_flash(port, path, erase, log):
     try:
         base = ["--chip", "esp8266", "--port", port, "--baud", "460800"]
         if erase:
-            log("Apagando a memoria da GBS (isso apaga presets e Wi-Fi salvos) ...")
+            log(t("Apagando a memória da GBS (isso apaga presets e Wi-Fi salvos) ...",
+                  "Erasing the GBS memory (this deletes saved presets and Wi-Fi) ..."))
             esptool.main(base + ["erase-flash"])
-        log("Gravando o firmware pelo cabo USB (NAO desconecte a GBS ate terminar) ...")
+        log(t("Gravando o firmware pelo cabo USB (NÃO desconecte a GBS até terminar) ...",
+              "Writing the firmware over USB (do NOT unplug the GBS until it finishes) ..."))
         esptool.main(base + ["write-flash", "0x0", path])
     except SystemExit as exc:
         if exc.code not in (0, None):
             raise UpdateError(
-                "A gravacao por USB falhou.\n"
-                "Confira o cabo (precisa ser de dados), o driver CH340 e se nenhum outro "
-                "programa esta usando a porta."
+                t("A gravação por USB falhou.\n"
+                  "Confira o cabo (precisa ser de dados), o driver CH340 e se nenhum outro "
+                  "programa está usando a porta.",
+                  "Writing over USB failed.\n"
+                  "Check the cable (it must be a data cable), the CH340 driver and that no other "
+                  "program is using the port.")
             )
     finally:
         sys.stdout, sys.stderr = old_out, old_err
-    log("Pronto! Desconecte e reconecte a GBS.")
+    log(t("Pronto! Desconecte e reconecte a GBS.", "Done! Unplug the GBS and plug it back in."))
 
 
 def run_gui():
-    import tkinter as tk
-    from tkinter import filedialog, messagebox, ttk
+    import janela  # so aqui: o modo texto roda sem o Pillow
 
-    root = tk.Tk()
-    root.title("%s %s - GBS-Control PT-BR" % (APP_NAME, APP_VERSION))
-    root.geometry("620x620")
-    root.minsize(560, 560)
-
-    messages = queue.Queue()
-    cancel = threading.Event()
-    state = {"busy": False}
-
-    def log(msg):
-        messages.put(("log", msg))
-
-    fw_default = bundled_firmware()
-
-    header = ttk.Label(
-        root,
-        text="GBS-Control PT-BR  -  Atualizador",
-        font=("Segoe UI", 15, "bold"),
-    )
-    header.pack(pady=(12, 0))
-    ttk.Label(root, text="by Maniaco Game Room", foreground="#666").pack()
-
-    notebook = ttk.Notebook(root)
-    notebook.pack(fill="x", padx=12, pady=10)
-
-    # ---- aba OTA ----
-    ota_tab = ttk.Frame(notebook, padding=12)
-    notebook.add(ota_tab, text="  Atualizar por Wi-Fi  ")
-    ttk.Label(
-        ota_tab,
-        text="1) Descubra o IP da GBS (aparece na tela OLED ou no roteador)\n"
-        "2) Digite o IP abaixo\n3) Clique em Enviar",
-        justify="left",
-    ).grid(row=0, column=0, columnspan=3, sticky="w", pady=(0, 8))
-    ttk.Label(ota_tab, text="IP da GBS:").grid(row=1, column=0, sticky="w")
-    ip_var = tk.StringVar(value="192.168.0.")
-    ttk.Entry(ota_tab, textvariable=ip_var, width=24).grid(row=1, column=1, sticky="w", padx=6)
-    ttk.Label(ota_tab, text="Firmware:").grid(row=2, column=0, sticky="w", pady=(8, 0))
-    ota_file = tk.StringVar(value=fw_default)
-    ttk.Entry(ota_tab, textvariable=ota_file, width=44).grid(row=2, column=1, sticky="we", padx=6, pady=(8, 0))
-
-    def pick(var):
-        chosen = filedialog.askopenfilename(
-            title="Escolha o firmware (.bin)", filetypes=[("Firmware", "*.bin"), ("Todos", "*.*")]
-        )
-        if chosen:
-            var.set(chosen)
-
-    ttk.Button(ota_tab, text="Escolher...", command=lambda: pick(ota_file)).grid(row=2, column=2, pady=(8, 0))
-    check_update_btn = ttk.Button(ota_tab, text="Verificar atualizacao no GitHub")
-    check_update_btn.grid(row=3, column=0, columnspan=3, sticky="w", pady=(10, 0))
-    ota_tab.columnconfigure(1, weight=1)
-
-    # ---- aba USB ----
-    usb_tab = ttk.Frame(notebook, padding=12)
-    notebook.add(usb_tab, text="  Gravar por USB (primeira vez)  ")
-    ttk.Label(
-        usb_tab,
-        text="Ligue a GBS no computador com um cabo USB de DADOS\n"
-        "(ligada por USB na placa D1 mini), escolha a porta e clique em Gravar.",
-        justify="left",
-    ).grid(row=0, column=0, columnspan=3, sticky="w", pady=(0, 8))
-    ttk.Label(usb_tab, text="Porta (COM):").grid(row=1, column=0, sticky="w")
-    port_var = tk.StringVar()
-    port_box = ttk.Combobox(usb_tab, textvariable=port_var, width=22, state="readonly")
-    port_box.grid(row=1, column=1, sticky="w", padx=6)
-
-    def refresh_ports():
-        ports = list_serial_ports()
-        port_box["values"] = ports
-        if ports and not port_var.get():
-            port_var.set(ports[0])
-        if not ports:
-            port_var.set("")
-
-    ttk.Button(usb_tab, text="Atualizar lista", command=refresh_ports).grid(row=1, column=2)
-    ttk.Label(usb_tab, text="Firmware:").grid(row=2, column=0, sticky="w", pady=(8, 0))
-    usb_file = tk.StringVar(value=fw_default)
-    ttk.Entry(usb_tab, textvariable=usb_file, width=44).grid(row=2, column=1, sticky="we", padx=6, pady=(8, 0))
-    ttk.Button(usb_tab, text="Escolher...", command=lambda: pick(usb_file)).grid(row=2, column=2, pady=(8, 0))
-    erase_var = tk.BooleanVar(value=False)
-    ttk.Checkbutton(
-        usb_tab,
-        text="Apagar tudo antes (some com presets e Wi-Fi salvos - so se der problema)",
-        variable=erase_var,
-    ).grid(row=3, column=0, columnspan=3, sticky="w", pady=(8, 0))
-    ttk.Label(usb_tab, text="IP da GBS (opcional):").grid(row=4, column=0, sticky="w", pady=(8, 0))
-    ttk.Entry(usb_tab, textvariable=ip_var, width=24).grid(row=4, column=1, sticky="w", padx=6, pady=(8, 0))
-    ttk.Label(
-        usb_tab,
-        text="Se a GBS ainda responder pela rede, informe o IP pra fazer\n"
-        "backup dos presets antes de gravar. Se o Wi-Fi parou de\n"
-        "funcionar (por isso o USB), pode deixar em branco.",
-        foreground="#888",
-        justify="left",
-    ).grid(row=5, column=0, columnspan=3, sticky="w", pady=(2, 0))
-    usb_tab.columnconfigure(1, weight=1)
-    refresh_ports()
-
-    # ---- aba Restaurar backup ----
-    restore_tab = ttk.Frame(notebook, padding=12)
-    notebook.add(restore_tab, text="  Restaurar backup  ")
-    ttk.Label(
-        restore_tab,
-        text="Desfaz uma atualizacao: regrava o firmware de quando o backup\n"
-        "foi feito (se foi salvo) e reenvia os presets e configuracoes.",
-        justify="left",
-    ).grid(row=0, column=0, columnspan=2, sticky="w", pady=(0, 8))
-    ttk.Label(restore_tab, text="IP da GBS:").grid(row=1, column=0, sticky="w")
-    ttk.Entry(restore_tab, textvariable=ip_var, width=24).grid(row=1, column=1, sticky="w", padx=6)
-    ttk.Label(restore_tab, text="Backup:").grid(row=2, column=0, sticky="nw", pady=(8, 0))
-    backup_var = tk.StringVar()
-    backup_box = ttk.Combobox(restore_tab, textvariable=backup_var, width=42, state="readonly")
-    backup_box.grid(row=2, column=1, sticky="we", padx=6, pady=(8, 0))
-    backup_paths = []
-
-    def refresh_backups():
-        backups = list_backups()
-        backup_paths[:] = [folder for folder, _info in backups]
-        labels = []
-        for folder, info in backups:
-            ts = info.get("timestamp", os.path.basename(folder))
-            ver = info.get("device_version") or "?"
-            fw_note = "com firmware" if info.get("has_firmware") else "so dados"
-            labels.append("%s - v%s (%s)" % (ts, ver, fw_note))
-        backup_box["values"] = labels
-        if labels and not backup_var.get():
-            backup_box.current(0)
-        if not labels:
-            backup_var.set("")
-
-    ttk.Button(restore_tab, text="Atualizar lista", command=refresh_backups).grid(row=2, column=2, pady=(8, 0))
-
-    def open_backups_folder():
-        os.startfile(backups_dir())  # noqa: S606 - Windows-only tool, user-initiated
-
-    ttk.Button(restore_tab, text="Abrir pasta de backups", command=open_backups_folder).grid(
-        row=3, column=0, columnspan=3, sticky="w", pady=(8, 0)
-    )
-    restore_tab.columnconfigure(1, weight=1)
-    refresh_backups()
-
-    # ---- barra, botoes e log ----
-    progress = ttk.Progressbar(root, maximum=100)
-    progress.pack(fill="x", padx=12)
-    buttons = ttk.Frame(root)
-    buttons.pack(fill="x", padx=12, pady=8)
-    send_btn = ttk.Button(buttons, text="Enviar / Gravar")
-    send_btn.pack(side="left")
-    cancel_btn = ttk.Button(buttons, text="Cancelar", state="disabled")
-    cancel_btn.pack(side="left", padx=8)
-
-    log_box = tk.Text(root, height=12, state="disabled", wrap="word", bg="#101010", fg="#d8d8d8")
-    log_box.pack(fill="both", expand=True, padx=12, pady=(0, 12))
-
-    def append_log(text):
-        log_box.configure(state="normal")
-        log_box.insert("end", text + "\n")
-        log_box.see("end")
-        log_box.configure(state="disabled")
-
-    def pump():
-        try:
-            while True:
-                kind, value = messages.get_nowait()
-                if kind == "log":
-                    append_log(value)
-                elif kind == "progress":
-                    progress["value"] = value * 100
-                elif kind == "done":
-                    state["busy"] = False
-                    send_btn.configure(state="normal")
-                    cancel_btn.configure(state="disabled")
-                    on_tab_changed()
-                    done_tab, error = value
-                    if error:
-                        messagebox.showerror(APP_NAME, error)
-                    elif done_tab == TAB_RESTORE:
-                        messagebox.showinfo(APP_NAME, "Restauracao concluida!")
-                    else:
-                        messagebox.showinfo(APP_NAME, "Tudo certo! A GBS vai reiniciar.")
-                elif kind == "refresh_backups":
-                    refresh_backups()
-                elif kind == "update_check_error":
-                    state["busy"] = False
-                    check_update_btn.configure(state="normal")
-                    messagebox.showerror(APP_NAME, value)
-                elif kind == "update_check_result":
-                    state["busy"] = False
-                    check_update_btn.configure(state="normal")
-                    tag, url, name, local_version = value
-                    if local_version and not is_newer_version(tag, local_version):
-                        messagebox.showinfo(
-                            APP_NAME, "Voce ja esta na versao mais recente (%s)." % local_version
-                        )
-                        continue
-                    msg = "Versao mais recente no GitHub: %s" % tag
-                    msg += (
-                        "\nVersao atual da GBS: %s" % local_version
-                        if local_version
-                        else "\n(nao consegui confirmar a versao atual da GBS - confira o IP)"
-                    )
-                    msg += "\n\nBaixar agora?"
-                    if messagebox.askyesno(APP_NAME, msg):
-                        dest = os.path.join(tempfile.gettempdir(), name)
-                        state["busy"] = True
-                        check_update_btn.configure(state="disabled")
-                        progress["value"] = 0
-
-                        def download_work(url=url, dest=dest):
-                            derror = ""
-                            try:
-                                download_github_asset(
-                                    url, dest, log, lambda v: messages.put(("progress", v))
-                                )
-                            except UpdateError as exc:
-                                derror = str(exc)
-                            except Exception as exc:  # noqa: BLE001
-                                derror = "Erro inesperado: %s" % exc
-                            messages.put(("update_downloaded", (dest, derror)))
-
-                        threading.Thread(target=download_work, daemon=True).start()
-                elif kind == "update_downloaded":
-                    state["busy"] = False
-                    check_update_btn.configure(state="normal")
-                    dest, derror = value
-                    if derror:
-                        messagebox.showerror(APP_NAME, derror)
-                    else:
-                        ota_file.set(dest)
-                        notebook.select(0)
-                        messagebox.showinfo(
-                            APP_NAME,
-                            "Firmware baixado!\nClique em 'Enviar / Gravar' para atualizar a GBS agora.",
-                        )
-        except queue.Empty:
-            pass
-        root.after(100, pump)
-
-    def check_for_update():
-        if state["busy"]:
-            return
-        ip = ip_var.get().strip()
-        state["busy"] = True
-        check_update_btn.configure(state="disabled")
-
-        def work():
-            try:
-                tag, url, name = fetch_latest_release_info()
-            except UpdateError as exc:
-                messages.put(("update_check_error", str(exc)))
-                return
-            except Exception as exc:  # noqa: BLE001
-                messages.put(("update_check_error", "Erro inesperado: %s" % exc))
-                return
-            local_version = fetch_device_version(ip) if ip and not ip.endswith(".") else ""
-            messages.put(("update_check_result", (tag, url, name, local_version)))
-
-        threading.Thread(target=work, daemon=True).start()
-
-    check_update_btn.configure(command=check_for_update)
-
-    TAB_OTA, TAB_USB, TAB_RESTORE = 0, 1, 2
-    BTN_LABELS = {TAB_OTA: "Enviar / Gravar", TAB_USB: "Enviar / Gravar", TAB_RESTORE: "Restaurar"}
-
-    def on_tab_changed(_event=None):
-        if not state["busy"]:
-            send_btn.configure(text=BTN_LABELS.get(notebook.index(notebook.select()), "Enviar / Gravar"))
-
-    notebook.bind("<<NotebookTabChanged>>", on_tab_changed)
-
-    def start():
-        if state["busy"]:
-            return
-        tab = notebook.index(notebook.select())
-        ip = ip_var.get().strip()
-        ip_ok = bool(ip) and not ip.endswith(".")
-        backup_folder = None
-
-        if tab == TAB_OTA and not ip_ok:
-            messagebox.showwarning(APP_NAME, "Digite o IP completo da GBS.")
-            return
-        if tab == TAB_USB and not ip_ok and not messagebox.askyesno(
-            APP_NAME,
-            "Sem o IP da GBS nao da pra fazer backup dos presets antes de gravar "
-            "(normal se o Wi-Fi parou de funcionar, por isso o USB).\n\n"
-            "Continuar mesmo assim, sem backup?",
-        ):
-            return
-        if tab == TAB_RESTORE:
-            if not backup_paths or backup_box.current() < 0:
-                messagebox.showwarning(APP_NAME, "Escolha um backup pra restaurar.")
-                return
-            if not ip_ok:
-                messagebox.showwarning(APP_NAME, "Digite o IP completo da GBS.")
-                return
-            backup_folder = backup_paths[backup_box.current()]
-            with open(os.path.join(backup_folder, BACKUP_INFO_FILE), encoding="utf-8") as f:
-                info = json.load(f)
-            warn = (
-                "Isso vai SOBRESCREVER os presets e configuracoes atuais da GBS "
-                "com os do backup de %s" % info.get("timestamp", "?")
-            )
-            if info.get("has_firmware"):
-                warn += ", e regravar o firmware v%s por cima do atual" % info.get("device_version", "?")
-            warn += ".\n\nContinuar?"
-            if not messagebox.askyesno(APP_NAME, warn):
-                return
-
-        path = (usb_file if tab == TAB_USB else ota_file).get().strip()
-        state["busy"] = True
-        cancel.clear()
-        progress["value"] = 0
-        send_btn.configure(state="disabled")
-        # Cancelar so tem efeito de verdade no envio por Wi-Fi (OTA/backup): a
-        # gravacao por USB (esptool) e uma chamada bloqueante que, uma vez
-        # iniciada, nao da pra interromper com seguranca. Por isso o botao
-        # fica desabilitado nessa aba, em vez de dar a falsa impressao de que
-        # cancelar funciona.
-        cancel_btn.configure(state="disabled" if tab == TAB_USB else "normal")
-
-        def work():
-            error = ""
-            made_backup = False
-            try:
-                if tab == TAB_OTA:
-                    log("Fazendo backup dos dados da GBS antes de atualizar ...")
-                    save_backup_snapshot(ip, log, lambda v: messages.put(("progress", v * 0.3)), cancel)
-                    made_backup = True
-                    messages.put(("progress", 0))
-                    ota_upload(ip, path, log, lambda v: messages.put(("progress", v)), cancel)
-                elif tab == TAB_USB:
-                    if ip_ok:
-                        log("Fazendo backup dos dados da GBS antes de gravar ...")
-                        save_backup_snapshot(ip, log, lambda v: messages.put(("progress", v * 0.3)), cancel)
-                        made_backup = True
-                        messages.put(("progress", 0))
-                    usb_flash(port_var.get(), path, erase_var.get(), log)
-                else:
-                    restore_backup(ip, backup_folder, log, lambda v: messages.put(("progress", v)), cancel)
-            except UpdateError as exc:
-                error = str(exc)
-                log("ERRO: " + error)
-            except Exception as exc:  # noqa: BLE001
-                error = "Erro inesperado: %s" % exc
-                log(error)
-            messages.put(("done", (tab, error)))
-            if made_backup:
-                messages.put(("refresh_backups", None))
-
-        threading.Thread(target=work, daemon=True).start()
-
-    send_btn.configure(command=start)
-    cancel_btn.configure(command=cancel.set)
-    on_tab_changed()
-    append_log("Pronto. Escolha uma aba, preencha os campos e clique em Enviar / Gravar.")
-    if fw_default:
-        append_log("Firmware incluido: " + os.path.basename(fw_default))
-    pump()
-    root.mainloop()
+    janela.App().mainloop()
 
 
 def main():
